@@ -1,5 +1,5 @@
 ﻿// Î‘Î»Î»Î¬Î¾Ï„Îµ Ï„Î·Î½ Î­ÎºÎ´Î¿ÏƒÎ· ÏƒÎµ ÎºÎ¬Î¸Îµ Î±Î»Î»Î±Î³Î® Î±ÏÏ‡ÎµÎ¯Ï‰Î½, ÏŽÏƒÏ„Îµ Ï„Î± tablet Î½Î± Ï€Î¬ÏÎ¿Ï…Î½ Ï„Î· Î½Î­Î± Î­ÎºÎ´Î¿ÏƒÎ·
-const CACHE = 'vrilissiakos-form-v7';
+const CACHE = 'vrilissiakos-form-v8';
 const ASSETS = [
   './',
   'index.html',
