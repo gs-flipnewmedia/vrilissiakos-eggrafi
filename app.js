@@ -518,7 +518,11 @@ async function postToSheet(payload, url = settings.scriptUrl) {
     }
   } catch (err) {
     if (err.name === 'AbortError') throw new Error('Λήξη χρόνου σύνδεσης.');
-    if (err instanceof TypeError) throw new Error('Δεν ήταν δυνατή η σύνδεση με το Google.');
+    if (err instanceof TypeError) {
+      throw new Error(navigator.onLine
+        ? 'Δεν ήταν δυνατή η σύνδεση με το Google. Ελέγξτε ότι η ανάπτυξη έχει πρόσβαση «Οποιοσδήποτε» και ότι ο κωδικός βγήκε από το URL που τελειώνει σε /exec.'
+        : 'Δεν ήταν δυνατή η σύνδεση με το Google: δεν υπάρχει internet.');
+    }
     throw err;
   } finally {
     clearTimeout(timer);

@@ -92,6 +92,7 @@ function doGet() {
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('Εγγραφές')
     .addItem('Σύνδεση tablet', 'showConnect')
+    .addItem('Αλλαγή URL εφαρμογής ιστού', 'resetWebAppUrl')
     .addItem('Νέος κωδικός ασφαλείας (αποσυνδέει τα tablet)', 'resetSecret')
     .addToUi();
 }
@@ -114,36 +115,88 @@ function resetSecret() {
   showConnect();
 }
 
+function resetWebAppUrl() {
+  PropertiesService.getScriptProperties().deleteProperty('WEBAPP_URL');
+  showConnect();
+}
+
+// Δέχεται και URL λογαριασμών Google Workspace (…/a/macros/<domain>/s/…/exec)
+const WEBAPP_URL_RE = /^https:\/\/script\.google\.com\/(a\/macros\/[^/]+\/|macros\/)s\/[\w-]+\/exec$/;
+
+/**
+ * Καλείται από το παράθυρο σύνδεσης. Ελέγχει ότι το URL απαντά χωρίς σύνδεση λογαριασμού
+ * (όπως θα το καλέσει το tablet) και το αποθηκεύει.
+ * Το ScriptApp.getService().getUrl() δεν χρησιμοποιείται: επιστρέφει το URL της δοκιμαστικής
+ * έκδοσης (/dev), που δεν δουλεύει για το tablet.
+ */
+function saveWebAppUrl(url) {
+  url = String(url || '').trim();
+  if (/\/dev$/.test(url)) throw new Error('Αυτό είναι το URL δοκιμής (/dev). Χρειάζεται το URL που τελειώνει σε /exec.');
+  if (!WEBAPP_URL_RE.test(url)) throw new Error('Το URL πρέπει να είναι της μορφής https://script.google.com/macros/s/…/exec');
+
+  let res;
+  try {
+    res = UrlFetchApp.fetch(url, { muteHttpExceptions: true, followRedirects: true });
+  } catch (err) {
+    throw new Error('Το URL δεν απαντά: ' + err.message);
+  }
+  let body = null;
+  try { body = JSON.parse(res.getContentText()); } catch (err) { /* σελίδα σύνδεσης ή σφάλματος */ }
+  if (!body || !body.ok) {
+    const text = res.getContentText();
+    if (/accounts\.google\.com|ServiceLogin|signin/i.test(text)) {
+      throw new Error('Το URL ζητά σύνδεση λογαριασμού. Στην ανάπτυξη η «Πρόσβαση» πρέπει να είναι «Οποιοσδήποτε». ' +
+        'Αν δεν υπάρχει αυτή η επιλογή, ο λογαριασμός είναι Google Workspace που δεν το επιτρέπει: χρησιμοποιήστε λογαριασμό @gmail.com.');
+    }
+    throw new Error('Το URL δεν απάντησε σωστά (κωδικός ' + res.getResponseCode() + '). Ελέγξτε ότι αντιγράψατε το URL της εφαρμογής ιστού από «Ανάπτυξη → Διαχείριση αναπτύξεων».');
+  }
+  PropertiesService.getScriptProperties().setProperty('WEBAPP_URL', url);
+  return true;
+}
+
 function showConnect() {
   getSheet(); // δημιουργεί/μορφοποιεί το φύλλο από την πρώτη φορά
-  let url = ScriptApp.getService().getUrl();
+  const url = PropertiesService.getScriptProperties().getProperty('WEBAPP_URL') || '';
   const t = HtmlService.createTemplate(CONNECT_TEMPLATE);
-  t.deployed = !!url;
-  url = url ? url.replace(/\/dev$/, '/exec') : '';
+  t.hasUrl = !!url;
   // Ένας κωδικός που περιέχει URL + κωδικό ασφαλείας, για επικόλληση ή σάρωση στο tablet
   t.code = url ? 'VRL1.' + Utilities.base64EncodeWebSafe(JSON.stringify({ u: url, s: getSecret() }), Utilities.Charset.UTF_8).replace(/=+$/, '') : '';
   t.link = APP_URL && t.code ? APP_URL.replace(/[#?].*$/, '') + '#connect=' + t.code : '';
-  SpreadsheetApp.getUi().showModalDialog(t.evaluate().setWidth(460).setHeight(t.deployed ? 560 : 360), 'Σύνδεση tablet');
+  SpreadsheetApp.getUi().showModalDialog(t.evaluate().setWidth(480).setHeight(url ? 580 : 470), 'Σύνδεση tablet');
 }
 
 const CONNECT_TEMPLATE = `
 <style>
   body { font-family: Arial, sans-serif; font-size: 14px; color: #1a1d29; margin: 0; }
-  ol { padding-left: 20px; } li { margin: 6px 0; line-height: 1.45; }
-  textarea { width: 100%; height: 70px; font: 12px monospace; padding: 8px; box-sizing: border-box; border: 1px solid #ccc; border-radius: 6px; }
+  ol { padding-left: 20px; } li { margin: 5px 0; line-height: 1.45; }
+  input, textarea { width: 100%; font: 12px monospace; padding: 8px; box-sizing: border-box; border: 1px solid #ccc; border-radius: 6px; }
+  textarea { height: 70px; }
   button { margin-top: 8px; padding: 9px 16px; border: 0; border-radius: 6px; background: #c62a35; color: #fff; font-weight: bold; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: progress; }
   #qr { display: flex; justify-content: center; margin: 12px 0; }
   .muted { color: #5d6475; font-size: 12px; }
+  .err { color: #b3261e; font-weight: bold; }
 </style>
-<? if (!deployed) { ?>
-  <p><b>Πρώτα χρειάζεται μία φορά «Ανάπτυξη»:</b></p>
+<? if (!hasUrl) { ?>
+  <p><b>Πρώτη φορά: επικολλήστε το URL της εφαρμογής ιστού.</b></p>
   <ol>
     <li>Επεκτάσεις → <b>Apps Script</b></li>
-    <li>Πάνω δεξιά: <b>Ανάπτυξη → Νέα ανάπτυξη</b></li>
-    <li>Τύπος: <b>Εφαρμογή ιστού</b> · Εκτέλεση ως: <b>Εγώ</b> · Πρόσβαση: <b>Οποιοσδήποτε</b></li>
-    <li><b>Ανάπτυξη</b> και έγκριση δικαιωμάτων</li>
-    <li>Επιστρέψτε εδώ και ανοίξτε ξανά το «Εγγραφές → Σύνδεση tablet».</li>
+    <li><b>Ανάπτυξη → Διαχείριση αναπτύξεων</b> (αν δεν υπάρχει ανάπτυξη: <b>Νέα ανάπτυξη</b> → Εφαρμογή ιστού · Εκτέλεση ως: <b>Εγώ</b> · Πρόσβαση: <b>Οποιοσδήποτε</b>)</li>
+    <li>Αντιγράψτε το <b>URL εφαρμογής ιστού</b> (τελειώνει σε <b>/exec</b>) και επικολλήστε το εδώ:</li>
   </ol>
+  <input id="url" placeholder="https://script.google.com/macros/s/…/exec" spellcheck="false">
+  <button id="save" onclick="save()">Έλεγχος & αποθήκευση</button>
+  <p id="msg" class="muted"></p>
+  <script>
+    function save() {
+      var b = document.getElementById('save'), m = document.getElementById('msg');
+      b.disabled = true; m.className = 'muted'; m.textContent = 'Έλεγχος…';
+      google.script.run
+        .withSuccessHandler(function () { google.script.run.showConnect(); })
+        .withFailureHandler(function (e) { b.disabled = false; m.className = 'err'; m.textContent = e.message; })
+        .saveWebAppUrl(document.getElementById('url').value);
+    }
+  </script>
 <? } else { ?>
   <? if (link) { ?>
     <p><b>Σαρώστε με την κάμερα του tablet:</b></p>

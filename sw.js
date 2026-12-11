@@ -1,5 +1,5 @@
-// Αλλάξτε την έκδοση σε κάθε αλλαγή αρχείων, ώστε τα tablet να πάρουν τη νέα έκδοση
-const CACHE = 'vrilissiakos-form-v6';
+﻿// Î‘Î»Î»Î¬Î¾Ï„Îµ Ï„Î·Î½ Î­ÎºÎ´Î¿ÏƒÎ· ÏƒÎµ ÎºÎ¬Î¸Îµ Î±Î»Î»Î±Î³Î® Î±ÏÏ‡ÎµÎ¯Ï‰Î½, ÏŽÏƒÏ„Îµ Ï„Î± tablet Î½Î± Ï€Î¬ÏÎ¿Ï…Î½ Ï„Î· Î½Î­Î± Î­ÎºÎ´Î¿ÏƒÎ·
+const CACHE = 'vrilissiakos-form-v7';
 const ASSETS = [
   './',
   'index.html',
@@ -25,7 +25,7 @@ self.addEventListener('activate', e => {
   );
 });
 
-// Network-first: online παίρνει την τελευταία έκδοση, offline δουλεύει από την cache
+// Network-first: online Ï€Î±Î¯ÏÎ½ÎµÎ¹ Ï„Î·Î½ Ï„ÎµÎ»ÎµÏ…Ï„Î±Î¯Î± Î­ÎºÎ´Î¿ÏƒÎ·, offline Î´Î¿Ï…Î»ÎµÏÎµÎ¹ Î±Ï€ÏŒ Ï„Î·Î½ cache
 self.addEventListener('fetch', e => {
   const req = e.request;
   if (req.method !== 'GET' || new URL(req.url).origin !== location.origin) return;
