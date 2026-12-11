@@ -22,9 +22,10 @@ const HEADERS = [
   'Ημ/νία γέννησης', 'Διεύθυνση', 'Περιοχή', 'Τ.Κ.', 'E-mail', 'E-mail 2',
   'Κινητό πατέρα', 'Κινητό μητέρας', 'Κινητό αθλητή/τριας', 'Σταθερό', 'Σχολείο',
   'Συγκατάθεση φωτογραφιών', 'Συναίνεση επεξεργασίας δεδομένων', 'Γονέας / κηδεμόνας',
-  'Υπογραφή', 'PDF αίτησης'
+  'Υπογραφή', 'PDF αίτησης', 'Αρ. μέλους', 'Κάρτα μέλους', 'Κατάσταση κάρτας'
 ];
 const SIGNATURE_COL = HEADERS.indexOf('Υπογραφή') + 1;
+const COL = name => HEADERS.indexOf(name) + 1;
 const SIGNATURE_RE = /^data:image\/png;base64,[A-Za-z0-9+\/=]+$/;
 
 function doPost(e) {
@@ -41,6 +42,8 @@ function doPost(e) {
   if (body.action === 'ping') return json({ ok: true, sheet: SpreadsheetApp.getActiveSpreadsheet().getName() });
   if (body.action !== 'submit') return json({ ok: false, error: 'unknown_action' });
 
+  let result;
+  let appended = false;
   const lock = LockService.getScriptLock();
   lock.waitLock(30000);
   try {
@@ -56,14 +59,17 @@ function doPost(e) {
     const d = body.data || {};
     if (!SIGNATURE_RE.test(body.signature || '')) body.signature = '';
     const pdf = makePdf(body);
+    const memberId = nextMemberId();
 
     sheet.appendRow([
       body.id, fmtDateTime(body.createdAt), d.lastName, d.firstName, d.fatherName, d.motherName,
       fmtDate(d.birthDate), d.street, d.area, d.postalCode, d.email, d.email2,
       d.phoneFather, d.phoneMother, d.phoneAthlete, d.landline, d.school,
       yesNo(d.photoConsent), yesNo(d.dataConsent), d.guardianName,
-      '', pdf ? pdf.getUrl() : ''
+      '', pdf ? pdf.getUrl() : '',
+      memberId, '', wallyConfig() ? CARD.WAIT : ''
     ]);
+    appended = true;
 
     const row = sheet.getLastRow();
     try {
@@ -75,12 +81,18 @@ function doPost(e) {
       sheet.getRange(row, SIGNATURE_COL).setValue('(βλ. PDF)');
     }
 
-    return json({ ok: true, id: body.id, pdfUrl: pdf ? pdf.getUrl() : '' });
+    result = { ok: true, id: body.id, memberId: memberId, pdfUrl: pdf ? pdf.getUrl() : '' };
   } catch (err) {
-    return json({ ok: false, error: String(err) });
+    result = { ok: false, error: String(err) };
   } finally {
     lock.releaseLock();
   }
+
+  // Κάρτα μέλους στο WallyPass. Ό,τι δεν ολοκληρωθεί τώρα, το συνεχίζει ο αυτόματος έλεγχος ανά 5 λεπτά.
+  if (appended) {
+    try { processCards({ wait: true }); } catch (err) { console.error('WallyPass:', err); }
+  }
+  return json(result);
 }
 
 function doGet() {
@@ -93,6 +105,11 @@ function onOpen() {
   SpreadsheetApp.getUi().createMenu('Εγγραφές')
     .addItem('Σύνδεση tablet', 'showConnect')
     .addItem('Αλλαγή URL εφαρμογής ιστού', 'resetWebAppUrl')
+    .addSeparator()
+    .addItem('Ρύθμιση WallyPass (κάρτες μελών)', 'setupWallyPass')
+    .addItem('Αποστολή εκκρεμών καρτών τώρα', 'sendPendingCardsNow')
+    .addItem('Αποσύνδεση WallyPass', 'disconnectWallyPass')
+    .addSeparator()
     .addItem('Νέος κωδικός ασφαλείας (αποσυνδέει τα tablet)', 'resetSecret')
     .addToUi();
 }
@@ -217,6 +234,191 @@ const CONNECT_TEMPLATE = `
   <? } ?>
 <? } ?>`;
 
+/* ---------- Κάρτα μέλους (WallyPass) ----------
+ *
+ * Για κάθε αίτηση: νέα γραμμή στη λίστα του WallyPass → δημιουργία κάρτας → email στον γονέα
+ * (το email το στέλνει το WallyPass, με το SMTP και το κείμενο που έχουν οριστεί εκεί).
+ * Το API key και η λίστα αποθηκεύονται στις ρυθμίσεις του script (μενού «Ρύθμιση WallyPass»),
+ * ποτέ στον κώδικα. Ανά αθλητή υπάρχει μοναδικός αριθμός μέλους, ώστε τα αδέρφια με το ίδιο
+ * email γονέα να παίρνουν το καθένα τη δική του κάρτα.
+ */
+
+const WALLY_API = 'https://app.wallypass.com/api/v1';
+const CARD = { WAIT: 'Σε αναμονή', GEN: 'Δημιουργία κάρτας…', SENT: 'Εστάλη', ERR: 'Σφάλμα', NOMAIL: 'Χωρίς email' };
+const CARD_PENDING_RE = new RegExp('^(' + [CARD.WAIT, CARD.GEN, CARD.ERR].join('|') + ')');
+
+function wallyConfig() {
+  const p = PropertiesService.getScriptProperties();
+  const key = p.getProperty('WALLYPASS_KEY');
+  const list = p.getProperty('WALLYPASS_LIST');
+  return key && list ? { key: key, list: list } : null;
+}
+
+function wally(cfg, method, path, body) {
+  const opt = { method: method, headers: { 'X-API-Key': cfg.key, Accept: 'application/json' }, muteHttpExceptions: true };
+  if (body) { opt.contentType = 'application/json'; opt.payload = JSON.stringify(body); }
+  const res = UrlFetchApp.fetch(WALLY_API + path, opt);
+  let data = null;
+  try { data = JSON.parse(res.getContentText()); } catch (err) { /* όχι JSON */ }
+  return { code: res.getResponseCode(), data: data };
+}
+
+function wallyError(res) {
+  const msg = res.data && (res.data.message || res.data.error);
+  return CARD.ERR + ' ' + res.code + (msg ? ': ' + String(msg).slice(0, 150) : '');
+}
+
+function nextMemberId() {
+  const p = PropertiesService.getScriptProperties();
+  const n = Number(p.getProperty('MEMBER_SEQ') || 0) + 1;
+  p.setProperty('MEMBER_SEQ', String(n));
+  return 'VRL-' + ('000' + n).slice(-4);
+}
+
+// Αγωνιστική περίοδος: από 1 Ιουλίου ξεκινά η επόμενη (π.χ. 2026-27)
+function seasonLabel(date) {
+  const y = Number(Utilities.formatDate(date, 'Europe/Athens', 'yyyy'));
+  const m = Number(Utilities.formatDate(date, 'Europe/Athens', 'M'));
+  const start = m >= 7 ? y : y - 1;
+  return start + '-' + ('0' + ((start + 1) % 100)).slice(-2);
+}
+
+/**
+ * Προχωρά όσες αιτήσεις έχουν κάρτα σε εκκρεμότητα. Καλείται μετά από κάθε αίτηση,
+ * από τον αυτόματο έλεγχο ανά 5 λεπτά και από το μενού. Μπορεί να ξανατρέξει με ασφάλεια:
+ * ο αριθμός μέλους είναι μοναδικός στη λίστα του WallyPass, οπότε δεν δημιουργούνται διπλές κάρτες.
+ */
+function processCards(opts) {
+  const wait = !!(opts && opts.wait === true);
+  const cfg = wallyConfig();
+  if (!cfg) return { configured: false };
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return { busy: true };
+  const stats = { sent: 0, pending: 0, errors: 0 };
+  try {
+    const sheet = getSheet();
+    const last = sheet.getLastRow();
+    if (last < 2) return stats;
+    const values = sheet.getRange(2, 1, last - 1, HEADERS.length).getDisplayValues();
+    const statusCol = COL('Κατάσταση κάρτας');
+    const todo = [];
+    values.forEach((r, i) => {
+      if (CARD_PENDING_RE.test(r[statusCol - 1])) todo.push({ row: i + 2, r: r, status: r[statusCol - 1] });
+    });
+    if (!todo.length) return stats;
+    const setStatus = (t, s) => { t.status = s; sheet.getRange(t.row, statusCol).setValue(s); };
+    const v = (t, name) => String(t.r[COL(name) - 1] || '').trim();
+
+    // 1. Γραμμή στη λίστα του WallyPass
+    let created = false;
+    todo.forEach(t => {
+      if (t.status.indexOf(CARD.GEN) === 0) return;
+      const email = v(t, 'E-mail');
+      if (!email) { setStatus(t, CARD.NOMAIL); return; }
+      const submitted = v(t, 'Ημ/νία υποβολής').slice(0, 10);
+      const res = wally(cfg, 'post', '/lists/' + cfg.list + '/rows', {
+        email: email,
+        data: {
+          member_id: v(t, 'Αρ. μέλους'),
+          name: (v(t, 'Όνομα') + ' ' + v(t, 'Επώνυμο')).trim(),
+          season: seasonLabel(new Date()),
+          date: submitted,
+          email: email
+        }
+      });
+      // 409: υπάρχει ήδη (π.χ. επανάληψη μετά από σφάλμα), συνεχίζουμε κανονικά
+      if (res.code === 201 || res.code === 200 || res.code === 409) { setStatus(t, CARD.GEN); created = true; }
+      else { setStatus(t, wallyError(res)); stats.errors++; }
+    });
+    if (created) {
+      wally(cfg, 'post', '/lists/' + cfg.list + '/generate-passes');
+      if (wait) Utilities.sleep(6000);
+    }
+
+    // 2. Όταν η κάρτα είναι έτοιμη: αποστολή email και link στο Sheet
+    let noPass = false;
+    todo.forEach(t => {
+      if (t.status.indexOf(CARD.GEN) !== 0) return;
+      const found = wally(cfg, 'get', '/lists/' + cfg.list + '/rows?unique=' + encodeURIComponent(v(t, 'Αρ. μέλους')));
+      const rows = (found.data && (found.data.data || found.data.rows)) || [];
+      const row = Array.isArray(rows) ? rows[0] : null;
+      const pass = row && row.pass;
+      if (!pass || !pass.id) { stats.pending++; noPass = true; return; } // δημιουργείται ακόμα
+
+      const info = wally(cfg, 'get', '/passes/' + pass.id);
+      const link = (info.data && info.data.data && info.data.data.public_link) || '';
+      if (link) sheet.getRange(t.row, COL('Κάρτα μέλους')).setValue(link);
+
+      const already = row.email_sent_at || /sent/i.test(String(row.email_status || ''));
+      const res = already ? { code: 200 } : wally(cfg, 'post', '/passes/' + pass.id + '/email');
+      if (res.code === 200) {
+        setStatus(t, CARD.SENT + ' ' + Utilities.formatDate(new Date(), 'Europe/Athens', 'dd/MM/yyyy HH:mm'));
+        stats.sent++;
+      } else if (res.code === 400) {
+        stats.pending++; // η κάρτα δεν έχει ολοκληρωθεί ακόμα
+      } else {
+        setStatus(t, wallyError(res));
+        stats.errors++;
+      }
+    });
+    // Για κάρτες που δεν δημιουργήθηκαν ακόμα, ξαναζητείται η δημιουργία (αφορά μόνο όσες λείπουν)
+    if (noPass && !created) wally(cfg, 'post', '/lists/' + cfg.list + '/generate-passes');
+    return stats;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function setupWallyPass() {
+  const ui = SpreadsheetApp.getUi();
+  const r = ui.prompt('Ρύθμιση WallyPass',
+    'Επικολλήστε το API key από το WallyPass (Settings → API Key → Copy).\nΑποθηκεύεται μόνο στις ρυθμίσεις αυτού του script.',
+    ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return;
+  const key = r.getResponseText().trim();
+  if (!key) return;
+
+  const res = wally({ key: key }, 'get', '/lists');
+  if (res.code === 401 || res.code === 403) { ui.alert('Το API key δεν έγινε δεκτό από το WallyPass.'); return; }
+  if (res.code !== 200) { ui.alert('Το WallyPass απάντησε με σφάλμα ' + res.code + '. Δοκιμάστε ξανά σε λίγο.'); return; }
+  const lists = (res.data && (res.data.data || res.data.lists)) || [];
+  if (!lists.length) { ui.alert('Δεν βρέθηκε λίστα στο WallyPass. Φτιάξτε πρώτα μια λίστα με template κάρτας.'); return; }
+
+  let list = lists[0];
+  if (lists.length > 1) {
+    const names = lists.map((l, i) => (i + 1) + '. ' + l.name).join('\n');
+    const pick = ui.prompt('Ρύθμιση WallyPass', 'Σε ποια λίστα να μπαίνουν οι αθλητές; Γράψτε τον αριθμό:\n\n' + names, ui.ButtonSet.OK_CANCEL);
+    if (pick.getSelectedButton() !== ui.Button.OK) return;
+    list = lists[Number(pick.getResponseText().trim()) - 1];
+    if (!list) { ui.alert('Μη έγκυρη επιλογή.'); return; }
+  }
+
+  PropertiesService.getScriptProperties().setProperties({ WALLYPASS_KEY: key, WALLYPASS_LIST: list.uuid || list.id });
+
+  // Αυτόματος έλεγχος ανά 5 λεπτά για κάρτες που δεν ολοκληρώθηκαν αμέσως
+  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'processCards').forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('processCards').timeBased().everyMinutes(5).create();
+
+  getSheet();
+  ui.alert('Έτοιμο', 'Συνδέθηκε με τη λίστα «' + list.name + '».\nΚάθε νέα αίτηση θα παίρνει αριθμό μέλους και ο γονέας θα λαμβάνει την κάρτα με email.', ui.ButtonSet.OK);
+}
+
+function sendPendingCardsNow() {
+  if (!wallyConfig()) { SpreadsheetApp.getUi().alert('Πρώτα: Εγγραφές → Ρύθμιση WallyPass.'); return; }
+  const s = processCards({ wait: true });
+  if (s.busy) { SpreadsheetApp.getActive().toast('Γίνεται ήδη αποστολή, δοκιμάστε σε λίγο.'); return; }
+  SpreadsheetApp.getActive().toast('Εστάλησαν: ' + s.sent + ' · Σε αναμονή: ' + s.pending + ' · Σφάλματα: ' + s.errors, 'Κάρτες μελών', 8);
+}
+
+function disconnectWallyPass() {
+  const ui = SpreadsheetApp.getUi();
+  if (ui.alert('Αποσύνδεση WallyPass', 'Οι νέες αιτήσεις δεν θα παίρνουν κάρτα μέλους. Συνέχεια;', ui.ButtonSet.YES_NO) !== ui.Button.YES) return;
+  const p = PropertiesService.getScriptProperties();
+  p.deleteProperty('WALLYPASS_KEY');
+  p.deleteProperty('WALLYPASS_LIST');
+  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'processCards').forEach(t => ScriptApp.deleteTrigger(t));
+}
+
 /* ---------- Βοηθητικά ---------- */
 
 function getSheet() {
@@ -233,6 +435,10 @@ function getSheet() {
     // Όλα ως κείμενο, ώστε να μη χάνονται μηδενικά/+ στα τηλέφωνα
     sheet.getRange(1, 1, sheet.getMaxRows(), HEADERS.length).setNumberFormat('@');
     sheet.setColumnWidth(SIGNATURE_COL, 180);
+  } else if (sheet.getLastColumn() < HEADERS.length) {
+    // Φύλλο από παλαιότερη έκδοση: προσθήκη των νέων στηλών
+    sheet.getRange(1, 1, 1, HEADERS.length).setValues([HEADERS]).setFontWeight('bold').setBackground('#1e2b5e').setFontColor('#ffffff');
+    sheet.getRange(1, 1, sheet.getMaxRows(), HEADERS.length).setNumberFormat('@');
   }
   return sheet;
 }
